@@ -186,5 +186,43 @@ class TestPickerExecution(IsolationFixture):
         for kind in ("single", "dual"):
             self.assertIsNone(self.select(kind, mode="Force Initial")[0])
 
+    def test_continued_is_false_for_initial_generation(self):
+        for kind in ("single", "dual"):
+            with self.subTest(kind=kind):
+                self.assertIs(self.select(kind, project="Empty")[-1], False)
+
+    def test_continued_is_false_for_force_initial_even_when_clips_exist(self):
+        self.single(project="SingleOnly")
+        self.dual(project="DualOnly")
+        for kind, project in (("single", "SingleOnly"), ("dual", "DualOnly")):
+            with self.subTest(kind=kind):
+                self.assertIs(self.select(kind, project=project, mode="Force Initial")[-1], False)
+
+    def test_continued_is_true_when_a_clip_is_loaded(self):
+        self.single(project="SingleOnly")
+        self.dual(project="DualOnly")
+        for kind, project in (("single", "SingleOnly"), ("dual", "DualOnly")):
+            with self.subTest(kind=kind):
+                args = self.select(kind, project=project)
+                self.assertIsNotNone(args[0])
+                self.assertIs(args[-1], True)
+
+
+class TestDualPreview(IsolationFixture):
+    def test_real_first_pass_frames_win_over_missing_second_pass_frames(self):
+        images_a = torch.ones(2, 64, 64, 3)
+        meta, clip_dir, preview = dual.save_dual_clip_asset(
+            latent_a=self.latent, latent_b=self.latent,
+            images_a=images_a, images_b=None,
+            project_name="Mixed", shot_tag="Preview", save_video=False)
+        self.assertEqual(meta.variant_labels, ["一采", "二采"])
+        # The real frames are white; a placeholder card is dark. Before the fix
+        # the second pass fallback overwrote the gallery preview with darkness.
+        from PIL import ImageStat
+        self.assertGreater(ImageStat.Stat(preview.convert("L")).mean[0], 200)
+        listed = api.get_project_clips_api("Mixed", asset_kind="dual")["clips"][0]
+        self.assertIn("preview.png", listed["thumbnail_url"])
+        self.assertGreater(os.path.getsize(os.path.join(clip_dir, "preview.png")), 0)
+
 if __name__ == "__main__":
     unittest.main()

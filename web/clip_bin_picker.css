@@ -714,6 +714,12 @@
     border: 1px solid rgba(16, 185, 129, 0.3);
 }
 
+.variant-badge.variant-missing {
+    background: rgba(148, 163, 184, 0.08);
+    color: #94a3b8;
+    border: 1px dashed rgba(148, 163, 184, 0.45);
+}
+
 
 /* RAFOLIE 2026-09-28: responsive DOM layout, scoped to this plugin. */
 .minimax-clip-bin-container { margin: 0; min-width: 0; min-height: 0; }
