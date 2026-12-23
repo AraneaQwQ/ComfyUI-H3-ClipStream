@@ -28,6 +28,7 @@ from .clip_bin_manager import (
     load_clip_asset,
     load_project_index,
     filter_clips_by_kind,
+    clip_folder_fingerprint,
     list_projects,
     pil_to_tensor,
     create_placeholder_card,
@@ -160,7 +161,11 @@ class MiniMaxClipBinSaverNode(io.ComfyNode):
 
 
 class MiniMaxClipBinPickerNode(io.ComfyNode):
-    """Visually browses and loads clips from the Clip Bin, with a three-mode switch (Auto / Force Initial / Strict Chaining)."""
+    """Visually browses and loads clips from the Clip Bin, with a three-mode switch (Auto / Force Initial / Strict Chaining).
+
+    The last output, ``continued``, is True when this run actually loaded a
+    continuation clip and False when it fell back to initial generation.
+    """
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -182,17 +187,46 @@ class MiniMaxClipBinPickerNode(io.ComfyNode):
                 io.String.Output(display_name='prompt'),
                 io.String.Output(display_name='clip_id'),
                 io.String.Output(display_name='project_name'),
+                io.Boolean.Output(display_name='continued'),
             ],
         )
 
 
     @classmethod
-    def fingerprint_inputs(cls, **kwargs):
-        # Force re-execution on every queued prompt: this node reads mutable disk state.
-        # Without it, ComfyUI's RAM-pressure cache serves the stale output of a previous
-        # run whenever the widget inputs are unchanged (e.g. Auto + 'latest'), which
-        # silently breaks continuation. float('nan') never equals itself -> new key each run.
-        return float("nan")
+    def fingerprint_inputs(cls, project_name: str = "Default_Project",
+                           mode: str = "Auto (首段全新 / 后续自动接续)",
+                           clip_selection: str = "latest", **kwargs):
+        # This node reads mutable disk state, but its output only depends on the
+        # clip it resolves to and that clip's files.  Key the cache on those so an
+        # unchanged selection can be reused, while a newly saved card (Auto +
+        # latest) or an overwritten card still changes the key.  Anything that
+        # cannot be resolved returns NaN (never equal), keeping the old
+        # always-rerun fallback for errors.
+        try:
+            p_name = (project_name or "Default_Project").strip()
+            if mode.startswith("Force Initial"):
+                return ("initial", p_name, mode)
+            sel = (clip_selection or "latest").strip()
+            auto_latest = sel.lower() in ("latest", "", "0", "auto", "default")
+            idx = load_project_index(p_name)
+            clips = filter_clips_by_kind(p_name, idx.get("clips", []), "single")
+            if mode.startswith("Auto") and not clips and auto_latest:
+                return ("initial", p_name, mode)
+            if not clips:
+                return float("NaN")
+            if auto_latest:
+                target_clip_id = clips[0]["clip_id"]
+            else:
+                matched = [c for c in clips if sel in c.get("clip_id", "") or sel in c.get("shot_tag", "")]
+                if not matched:
+                    return float("NaN")
+                target_clip_id = matched[0]["clip_id"]
+            token = clip_folder_fingerprint(p_name, target_clip_id)
+            if token is None:
+                return float("NaN")
+            return ("clip", p_name, mode, target_clip_id, token)
+        except Exception:
+            return float("NaN")
 
     @classmethod
     def execute(
@@ -217,7 +251,7 @@ class MiniMaxClipBinPickerNode(io.ComfyNode):
             logger.info("[Clip Bin Picker] Initial generation for project '%s' (mode: %s).", p_name, mode)
             card = create_placeholder_card("✨ Initial Clip Mode", f"Project: {p_name} | Ready for First Clip (No Context)")
             placeholder_tensor = pil_to_tensor(card)
-            return io.NodeOutput(None, placeholder_tensor, placeholder_tensor, '', '[INITIAL_GENERATION]', p_name, ui={'images': []})
+            return io.NodeOutput(None, placeholder_tensor, placeholder_tensor, '', '[INITIAL_GENERATION]', p_name, False, ui={'images': []})
 
         # Strict Chaining with an empty bin -> loud failure.
         if not clips:
@@ -244,7 +278,7 @@ class MiniMaxClipBinPickerNode(io.ComfyNode):
         logger.info("[Clip Bin Picker] Loaded clip '%s' (%s frames | tag: '%s')",
                     target_clip_id, frames, meta_dict.get("shot_tag", ""))
 
-        return io.NodeOutput(out_latent, tail_tensor, first_tensor, prompt_str, target_clip_id, p_name, ui={'images': []})
+        return io.NodeOutput(out_latent, tail_tensor, first_tensor, prompt_str, target_clip_id, p_name, True, ui={'images': []})
 
 
 NODE_LIST = [MiniMaxClipBinSaverNode, MiniMaxClipBinPickerNode]

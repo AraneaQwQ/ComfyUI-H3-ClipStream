@@ -121,9 +121,9 @@ blend tokens, perform color correction, or promise an invisible seam.
 | Node | What it does |
 |------|-------------|
 | **Clip Bin Saver** | Archives an H3 AV latent + preview card + shot tag + lineage into a project folder (real video duration is probed with ffprobe and shown on the card) |
-| **Clip Bin Picker** | Visual card gallery. 3 modes: **Auto** / **Force Initial** / **Strict Chaining**. Outputs `latent`, `tail_frame`, `first_frame`, `prompt`, `clip_id`, `project_name` |
+| **Clip Bin Picker** | Visual card gallery. 3 modes: **Auto** / **Force Initial** / **Strict Chaining**. Outputs `latent`, `tail_frame`, `first_frame`, `prompt`, `clip_id`, `project_name`, `continued` |
 | **Dual Clip Saver** (一采+二采) | Archives the latents of both sampler passes (一采 required, 二采 optional) into **one card**, badged 「仅一采」 / 「含一采+二采」 |
-| **Dual Clip Picker** (一采+二采) | Same 3 modes as the Picker. One card click outputs **both** `latent_一采` and `latent_二采` (a pass that didn't run outputs `None`), plus `first_frame` / `tail_frame` / `prompt` / `clip_id` / `project_name` |
+| **Dual Clip Picker** (一采+二采) | Same 3 modes as the Picker. One card click outputs **both** `latent_一采` and `latent_二采` (a pass that didn't run outputs `None`), plus `first_frame` / `tail_frame` / `prompt` / `clip_id` / `project_name` / `continued` |
 | **Clip Long Builder** | Panel for choosing the project, clicking cards out and dragging them into order. Reads the MP4s already archived in a project's cards, orders them by the shot number on the card (or by the dragged card order), pre-checks every segment with ffprobe and joins them into one long video. Each card shows the resolution and duration measured from its archived video. One `video` output that previews inline; written to `output/h3_long/<project>/` — never into the card library |
 
 #### Motion-Context (`conditioning/minimax`)
@@ -156,6 +156,8 @@ blend tokens, perform color correction, or promise an invisible seam.
 > When the Picker outputs `None` (first-clip), Motion Context detects the empty context and **passes conditioning through unchanged** (`trim_frames = 0`). Trim also passes through. The entire chain degrades gracefully into a normal first-clip workflow.
 
 > The Dual Picker shares the same three modes; in first-clip mode **both** latents output `None`.
+>
+> **`continued` output (boolean, last output on both Pickers):** `True` when this run actually loaded a continuation clip, `False` when it generated a first clip (Force Initial, or Auto with an empty bin). It reflects the actual run, so downstream switches can follow it without a separately maintained boolean widget.
 
 ### Project menu
 
@@ -457,9 +459,9 @@ Dual Picker.latent_二采 ─────────> context_latent（上一�
 | 节点 | 作用 |
 |------|------|
 | **Clip Bin Saver** | 把一段 H3 音画 latent + 预览卡 + 镜头标签 + 血缘归档进项目素材库（卡片时长按 ffprobe 实测显示） |
-| **Clip Bin Picker** | 可视化卡片画廊。三种模式：**Auto** / **Force Initial** / **Strict Chaining**。输出 `latent`、`tail_frame`、`first_frame`、`prompt`、`clip_id`、`project_name` |
+| **Clip Bin Picker** | 可视化卡片画廊。三种模式：**Auto** / **Force Initial** / **Strict Chaining**。输出 `latent`、`tail_frame`、`first_frame`、`prompt`、`clip_id`、`project_name`、`continued` |
 | **Dual Clip Saver** (一采+二采) | 把两条采样器路的 latent（一采必填、二采可选）归档进**同一张卡片**，卡片标注「仅一采」/「含一采+二采」 |
-| **Dual Clip Picker** (一采+二采) | 与 Picker 相同的三种模式。点一次卡片同时输出 `latent_一采` 与 `latent_二采`（没跑的那条路输出 `None`），另输出 `first_frame`/`tail_frame`/`prompt`/`clip_id`/`project_name` |
+| **Dual Clip Picker** (一采+二采) | 与 Picker 相同的三种模式。点一次卡片同时输出 `latent_一采` 与 `latent_二采`（没跑的那条路输出 `None`），另输出 `first_frame`/`tail_frame`/`prompt`/`clip_id`/`project_name`/`continued` |
 | **Clip Long Builder** | 面板里选项目、用卡片上的按钮排除、拖动卡片排序。读取项目卡片里已归档的 MP4，按卡片上的镜头序号（或你拖出来的顺序）排序，逐段 ffprobe 预检后拼成一个长视频。每张卡片显示它的归档视频实测分辨率与时长。只有一个 `video` 输出，节点上直接预览；成品写在 `output/h3_long/<项目>/`，不进卡片库 |
 
 #### Motion-Context（类别 `conditioning/minimax`）
@@ -490,6 +492,8 @@ Dual Picker.latent_二采 ─────────> context_latent（上一�
 | **Strict Chaining** | 库内必须有镜头，否则报错。接续指定/最新镜头。 |
 
 > **首段时 Picker 输出 `None`**：Motion Context 检测到空上下文后**原样透传 conditioning**（`trim_frames = 0`），Trim 也随之透传。整条链自然退化为普通首段工作流，无需拔线。
+>
+> **`continued` 布尔输出（两个 Picker 的最后一个输出）：** 本次实际加载了接续卡片时为 `True`；本次按首段生成时为 `False`（Force Initial，或 Auto 模式下项目库为空）。它反映本次实际运行结果，下游开关可以直接跟随它，不需要再手动维护一个布尔开关。
 
 > Dual Picker 同样支持三种模式；首段时**两个** latent 均输出 `None`。
 

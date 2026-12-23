@@ -30,11 +30,88 @@ from .clip_bin_manager import (
     load_project_index,
     filter_clips_by_kind,
     clip_asset_kind,
+    clip_folder_fingerprint,
     pil_to_tensor,
     create_placeholder_card,
 )
 
 logger = logging.getLogger("minimax_clip_bin_dual")
+
+
+def _latent_storage_key(latent: Optional[Dict[str, Any]]):
+    """Returns the identities of the sample tensors backing a latent dict.
+
+    Used to recognise when a bypassed 二采 branch passes the 一采 latent straight
+    through into DualSaver's ``latent_二采`` input (same source link -> same
+    tensors). Returns None if the latent shape is not recognised.
+    """
+    if not isinstance(latent, dict):
+        return None
+    samples = latent.get("samples")
+    if samples is None:
+        return None
+    if isinstance(samples, torch.Tensor):
+        tensors = (samples,)
+    elif hasattr(samples, "tensors"):
+        tensors = getattr(samples, "tensors")
+    elif isinstance(samples, (tuple, list)):
+        tensors = samples
+    elif hasattr(samples, "unbind"):
+        try:
+            tensors = samples.unbind()
+        except Exception:
+            return None
+    else:
+        return None
+    key = []
+    for t in tensors:
+        if not isinstance(t, torch.Tensor):
+            return None
+        key.append((t.data_ptr(), tuple(t.shape), tuple(t.stride()), str(t.dtype), str(t.device)))
+    return tuple(key)
+
+
+def _find_dual_clips(proj: str, log: bool = True) -> List[Dict[str, Any]]:
+    """Returns dual clip dicts for a project. Tries the index first, falls back to disk scan."""
+    try:
+        idx = load_project_index(proj)
+        clips = filter_clips_by_kind(proj, idx.get("clips", []), "dual")
+        if clips:
+            if log:
+                logger.info("[Dual Picker] Found %d clip(s) in index for '%s'", len(clips), proj)
+            return clips
+    except Exception as e:
+        if log:
+            logger.warning("[Dual Picker] Index load failed for '%s': %s", proj, e)
+
+    # Fallback: scan project directory for clip folders with latent files
+    from .clip_bin_manager import get_project_dir
+    try:
+        proj_dir = get_project_dir(proj)
+        scanned = []
+        if os.path.isdir(proj_dir):
+            for entry in sorted(os.listdir(proj_dir), reverse=True):
+                entry_path = os.path.join(proj_dir, entry)
+                if not os.path.isdir(entry_path) or entry.startswith("."):
+                    continue
+                # Check if this is a valid dual clip folder (has at least one variant latent)
+                if clip_asset_kind(entry_path) == "dual":
+                    meta_path = os.path.join(entry_path, "meta.json")
+                    meta = {"clip_id": entry, "shot_tag": entry}
+                    if os.path.isfile(meta_path):
+                        try:
+                            with open(meta_path, "r", encoding="utf-8") as f:
+                                meta = json.load(f)
+                        except Exception:
+                            pass
+                    scanned.append(meta)
+        if scanned and log:
+            logger.info("[Dual Picker] Found %d clip(s) via disk scan for '%s'", len(scanned), proj)
+        return scanned
+    except Exception as e:
+        if log:
+            logger.warning("[Dual Picker] Disk scan failed for '%s': %s", proj, e)
+        return []
 
 
 
@@ -99,6 +176,21 @@ class MiniMaxClipBinDualSaverNode(io.ComfyNode):
         save_video: bool = True,
         **kwargs
     ) -> io.NodeOutput:
+        # When the 二采 group is bypassed, ComfyUI's bypass pass-through can route
+        # the 一采 latent to latent_二采 as well (the prompt literally contains the
+        # same source link for both inputs). Saving that would create a fake 二采
+        # variant in the card, and the Picker would show 二采·原始/裁切后 even though
+        # 二采 never ran. Treat a shared source as "二采 not provided".
+        if latent_一采 is not None and latent_二采 is not None:
+            key_a = _latent_storage_key(latent_一采)
+            key_b = _latent_storage_key(latent_二采)
+            if key_a is not None and key_a == key_b:
+                logger.info("[Dual Saver] latent_二采 shares its source with latent_一采 (二采 bypassed?); saving 一采 only.")
+                latent_二采 = None
+                images_二采 = None
+                audio_二采 = None
+                video_file_二采 = ""
+
         meta_obj, clip_dir, preview_pil = save_dual_clip_asset(
             latent_a=latent_一采,
             latent_b=latent_二采,
@@ -145,6 +237,9 @@ class MiniMaxClipBinDualPickerNode(io.ComfyNode):
       - Strict Chaining: requires a clip, errors if bin is empty
 
     If the selected card only has 一采, the 二采 output will be empty (None).
+
+    The last output, ``continued``, is True when this run actually loaded a
+    continuation card and False when it fell back to initial generation.
     """
 
     @classmethod
@@ -168,17 +263,45 @@ class MiniMaxClipBinDualPickerNode(io.ComfyNode):
                 io.String.Output(display_name='clip_id'),
                 io.String.Output(display_name='project_name'),
                 io.String.Output(display_name='prompt'),
+                io.Boolean.Output(display_name='continued'),
             ],
         )
 
 
     @classmethod
-    def fingerprint_inputs(cls, **kwargs):
-        # Force re-execution on every queued prompt: this node reads mutable disk state.
-        # Without it, ComfyUI's RAM-pressure cache serves the stale output of a previous
-        # run whenever the widget inputs are unchanged (e.g. Auto + 'latest'), which
-        # silently breaks continuation. float('nan') never equals itself -> new key each run.
-        return float("nan")
+    def fingerprint_inputs(cls, project_name: str = "Default_Project",
+                           mode: str = "Auto (首段全新 / 后续自动接续)",
+                           clip_selection: str = "latest", **kwargs):
+        # This node reads mutable disk state, but its output only depends on the
+        # clip it resolves to and that clip's files.  Key the cache on those so an
+        # unchanged selection can be reused, while a newly saved card (Auto +
+        # latest) or an overwritten card still changes the key.  Anything that
+        # cannot be resolved returns NaN (never equal), keeping the old
+        # always-rerun fallback for errors.
+        try:
+            p_name = (project_name or "Default_Project").strip()
+            if mode.startswith("Force Initial"):
+                return ("initial", p_name, mode)
+            sel = (clip_selection or "latest").strip()
+            auto_latest = sel.lower() in ("latest", "", "0", "auto", "default")
+            clips = _find_dual_clips(p_name, log=False)
+            if mode.startswith("Auto") and not clips and auto_latest:
+                return ("initial", p_name, mode)
+            if not clips:
+                return float("NaN")
+            if auto_latest:
+                target_clip_id = clips[0]["clip_id"]
+            else:
+                matched = [c for c in clips if sel in c.get("clip_id", "") or sel in c.get("shot_tag", "")]
+                if not matched:
+                    return float("NaN")
+                target_clip_id = matched[0]["clip_id"]
+            token = clip_folder_fingerprint(p_name, target_clip_id)
+            if token is None:
+                return float("NaN")
+            return ("clip", p_name, mode, target_clip_id, token)
+        except Exception:
+            return float("NaN")
 
     @classmethod
     def execute(
@@ -190,52 +313,11 @@ class MiniMaxClipBinDualPickerNode(io.ComfyNode):
     ) -> io.NodeOutput:
         p_name = (project_name or "Default_Project").strip()
 
-        # --- Helper: find clips from index OR by scanning disk ---
-        def _find_clips(proj: str) -> List[Dict[str, Any]]:
-            """Returns list of clip dicts. Tries index first, falls back to disk scan."""
-            # Try the project index
-            try:
-                idx = load_project_index(proj)
-                clips = filter_clips_by_kind(proj, idx.get("clips", []), "dual")
-                if clips:
-                    logger.info("[Dual Picker] Found %d clip(s) in index for '%s'", len(clips), proj)
-                    return clips
-            except Exception as e:
-                logger.warning("[Dual Picker] Index load failed for '%s': %s", proj, e)
-
-            # Fallback: scan project directory for clip folders with latent files
-            from .clip_bin_manager import get_project_dir
-            try:
-                proj_dir = get_project_dir(proj)
-                scanned = []
-                if os.path.isdir(proj_dir):
-                    for entry in sorted(os.listdir(proj_dir), reverse=True):
-                        entry_path = os.path.join(proj_dir, entry)
-                        if not os.path.isdir(entry_path) or entry.startswith("."):
-                            continue
-                        # Check if this is a valid dual clip folder (has at least one variant latent)
-                        if clip_asset_kind(entry_path) == "dual":
-                            meta_path = os.path.join(entry_path, "meta.json")
-                            meta = {"clip_id": entry, "shot_tag": entry}
-                            if os.path.isfile(meta_path):
-                                try:
-                                    with open(meta_path, "r", encoding="utf-8") as f:
-                                        meta = json.load(f)
-                                except Exception:
-                                    pass
-                            scanned.append(meta)
-                if scanned:
-                    logger.info("[Dual Picker] Found %d clip(s) via disk scan for '%s'", len(scanned), proj)
-                return scanned
-            except Exception as e:
-                logger.warning("[Dual Picker] Disk scan failed for '%s': %s", proj, e)
-                return []
-
         # --- Initial / Force Initial mode ---
         is_initial = mode.startswith("Force Initial")
         auto_latest = (clip_selection or "latest").strip().lower() in ("latest", "", "0", "auto", "default")
         if not is_initial and mode.startswith("Auto") and auto_latest:
-            clips_check = _find_clips(p_name)
+            clips_check = _find_dual_clips(p_name)
             if len(clips_check) == 0:
                 is_initial = True
 
@@ -243,15 +325,15 @@ class MiniMaxClipBinDualPickerNode(io.ComfyNode):
             logger.info("[Dual Picker] Initial generation for '%s' (no context).", p_name)
             card = create_placeholder_card("✨ 首段模式", f"Project: {p_name} | 无接续源，全新生成")
             placeholder = pil_to_tensor(card)
-            return io.NodeOutput(None, None, placeholder, placeholder, '[INITIAL]', p_name, '', ui={'images': []})
+            return io.NodeOutput(None, None, placeholder, placeholder, '[INITIAL]', p_name, '', False, ui={'images': []})
 
         # --- Strict mode with empty bin ---
         if mode.startswith("Strict"):
-            if not _find_clips(p_name):
+            if not _find_dual_clips(p_name):
                 raise ValueError(f"DualPicker: 项目 '{p_name}' 无卡片。请用 Auto 模式生成首段。")
 
         # --- Resolve target clip ---
-        clips = _find_clips(p_name)
+        clips = _find_dual_clips(p_name)
         if not clips:
             raise ValueError(f"DualPicker: 项目 '{p_name}' 无卡片。")
 
@@ -293,7 +375,7 @@ class MiniMaxClipBinDualPickerNode(io.ComfyNode):
         variant_str = "+".join([v for v in ("一采", "二采") if variants.get(v, {}).get("has_latent", False)])
         logger.info("[Dual Picker] Loaded '%s' (%s) from '%s'", target_clip_id, variant_str, p_name)
 
-        return io.NodeOutput(latent_a, latent_b, first_frame, tail_frame, target_clip_id, p_name, prompt_str, ui={'images': []})
+        return io.NodeOutput(latent_a, latent_b, first_frame, tail_frame, target_clip_id, p_name, prompt_str, True, ui={'images': []})
 
 
 NODE_LIST = [MiniMaxClipBinDualSaverNode, MiniMaxClipBinDualPickerNode]

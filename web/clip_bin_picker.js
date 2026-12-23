@@ -48,7 +48,7 @@ app.registerExtension({
             }
             setupClipBinPickerWidget(this, nodeData.name === "MiniMaxClipBinDualPicker" ? "dual" : "single");
             if (nodeData.name === "MiniMaxClipBinDualPicker") {
-                // Leave room for seven outputs, controls and the card gallery.
+                // Leave room for eight outputs, controls and the card gallery.
                 // Only creation sets this default; saved workflow sizes win later.
                 this.setSize([Math.max(this.size[0], 680), Math.max(this.size[1], 640)]);
             }
@@ -87,6 +87,33 @@ function dualVariantName(label, clip) {
         if (parent) return "二采·裁切后";
     }
     return label;
+}
+
+function dualVariantDisplay(label, clip) {
+    const variant = clip?.variants?.[label];
+    if (!variant || !variant.has_latent) {
+        return {
+            hasLatent: false,
+            name: label,
+            detail: "未归档",
+            title: label === "二采"
+                ? "此存档未包含二采潜空间（二采未运行或已绕过）。"
+                : "此存档未包含一采潜空间。",
+        };
+    }
+    let title = "";
+    if (label === "二采") {
+        const parent = String(clip?.parent_clip_id || "").trim();
+        const initial = ["[INITIAL]", "[INITIAL_GENERATION]"].includes(parent.toUpperCase());
+        if (initial) title = "首段生成，不经过接续裁切。";
+        else if (parent) title = "接续生成的二采经过裁切，与一采时长不同属于正常现象。";
+    }
+    return {
+        hasLatent: true,
+        name: dualVariantName(label, clip),
+        detail: variant.duration_seconds != null ? Number(variant.duration_seconds).toFixed(2) + "s" : "?",
+        title,
+    };
 }
 
 function setupClipBinPickerWidget(node, assetKind) {
@@ -314,14 +341,23 @@ function setupClipBinPickerWidget(node, assetKind) {
             </div>
             ${(() => {
                 if (clip.variants) {
-                    const rows = Object.entries(clip.variants)
-                        .filter(([, v]) => v && v.has_latent)
-                        .map(([label, v]) => `
+                    const rows = ["一采", "二采"].map((label) => {
+                        const view = dualVariantDisplay(label, clip);
+                        if (!view.hasLatent) {
+                            return `
                             <div class="minimax-modal-row">
-                                <span class="label">${dualVariantName(label, clip)} 时长:</span>
+                                <span class="label">${label}:</span>
+                                <span class="value">${view.detail}</span>
+                            </div>`;
+                        }
+                        const v = clip.variants?.[label] || {};
+                        return `
+                            <div class="minimax-modal-row">
+                                <span class="label">${view.name} 时长:</span>
                                 <span class="value">${v.duration_seconds != null ? Number(v.duration_seconds).toFixed(2) + " 秒" : "?"}${v.frames ? ` (${v.frames} 帧)` : ""}</span>
-                            </div>`);
-                    return rows.join("") || `<div class="minimax-modal-row"><span class="label">规格参数:</span><span class="value">—</span></div>`;
+                            </div>`;
+                    });
+                    return rows.join("");
                 }
                 const durTxt = clip.duration_seconds != null ? Number(clip.duration_seconds).toFixed(2) + " 秒" : "";
                 return `<div class="minimax-modal-row"><span class="label">规格参数:</span><span class="value">${[clip.frames ? `${clip.frames} 帧` : "", durTxt, `${clip.fps || 24} fps`].filter(Boolean).join(" | ")}</span></div>`;
@@ -601,23 +637,17 @@ function setupClipBinPickerWidget(node, assetKind) {
                     if (clip.variants) {
                         const variantBar = document.createElement("div");
                         variantBar.className = "minimax-clip-variants";
-                        for (const [label, variant] of Object.entries(clip.variants)) {
-                            if (!variant?.has_latent) continue;
-                            const duration = variant.duration_seconds != null ? Number(variant.duration_seconds).toFixed(2) + "s" : "?";
+                        for (const label of ["一采", "二采"]) {
+                            const view = dualVariantDisplay(label, clip);
                             const badge = document.createElement("div");
-                            badge.className = `variant-badge ${label === "二采" ? "variant-b" : "variant-a"}`;
-                            if (label === "二采") {
-                                const parent = String(clip.parent_clip_id || "").trim();
-                                const initial = ["[INITIAL]", "[INITIAL_GENERATION]"].includes(parent.toUpperCase());
-                                if (initial) badge.title = "首段生成，不经过接续裁切。";
-                                else if (parent) badge.title = "接续生成的二采经过裁切，与一采时长不同属于正常现象。";
-                            }
+                            badge.className = `variant-badge ${label === "二采" ? "variant-b" : "variant-a"}${view.hasLatent ? "" : " variant-missing"}`;
+                            if (view.title) badge.title = view.title;
                             const name = document.createElement("span");
                             name.className = "variant-name";
-                            name.textContent = dualVariantName(label, clip);
+                            name.textContent = view.name;
                             const time = document.createElement("span");
                             time.className = "variant-duration";
-                            time.textContent = duration;
+                            time.textContent = view.detail;
                             badge.append(name, time);
                             variantBar.appendChild(badge);
                         }

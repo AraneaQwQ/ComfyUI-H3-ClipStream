@@ -181,7 +181,7 @@ def save_dual_clip_asset(
     ]
 
     preview_pil = None
-    preview_for_gallery = None
+    preview_is_real = False
 
     for variant_name, latent, images, audio, video_src in variant_configs:
         if latent is None:
@@ -230,15 +230,18 @@ def save_dual_clip_asset(
             first_pil.save(first_path, "PNG")
             tail_pil.save(tail_path, "PNG")
 
-            if preview_for_gallery is None:
+            # Prefer a real frame preview over a placeholder from the other pass.
+            if not preview_is_real:
                 preview_pil = create_side_by_side_preview(first_pil, tail_pil)
+                preview_is_real = True
         else:
             first_pil = create_placeholder_card(f"{variant_name} Start: {actual_shot}", f"{vmeta.frames} frames | {vmeta.duration_seconds}s")
             tail_pil = create_placeholder_card(f"{variant_name} Tail: {actual_shot}", "Ready for Next Clip")
             first_pil.save(first_path, "PNG")
             tail_pil.save(tail_path, "PNG")
 
-            if preview_for_gallery is None:
+            # Only use a placeholder when no variant has a real frame preview.
+            if preview_pil is None:
                 preview_pil = create_side_by_side_preview(first_pil, tail_pil)
 
         # Video archiving

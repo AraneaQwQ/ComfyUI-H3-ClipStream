@@ -318,6 +318,27 @@ def load_project_index(project_name: str) -> Dict[str, Any]:
     return rebuild_project_index(project_name)
 
 
+def clip_folder_fingerprint(project_name: str, clip_id: str):
+    """Returns a stable token for one clip folder's files, or None if unreadable.
+
+    Pickers use this together with the resolved clip_id for their cache key.
+    File names, sizes and mtime_ns are included so editing or overwriting a saved
+    card invalidates the cache, while adding an unrelated card does not.
+    """
+    try:
+        clip_dir = os.path.join(get_project_dir(project_name), clip_id)
+        entries = []
+        with os.scandir(clip_dir) as it:
+            for entry in it:
+                if entry.is_file():
+                    st = entry.stat()
+                    entries.append((entry.name, st.st_size, st.st_mtime_ns))
+        entries.sort()
+        return tuple(entries)
+    except OSError:
+        return None
+
+
 @project_locked
 def save_project_index(project_name: str, index_data: Dict[str, Any]) -> None:
     """Saves project index atomically; the previous file is preserved on failure."""
